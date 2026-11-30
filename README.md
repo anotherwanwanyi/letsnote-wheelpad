@@ -34,6 +34,7 @@ cd letsnote-wheelpad
 cargo build --release
 sudo install -Dm755 target/release/letsnote-wheelpad /usr/bin/letsnote-wheelpad
 sudo install -Dm644 packaging/udev/70-letsnote-wheelpad.rules /etc/udev/rules.d/70-letsnote-wheelpad.rules
+sudo install -Dm644 packaging/libinput/70-letsnote-wheelpad.quirks /usr/share/libinput/70-letsnote-wheelpad.quirks
 sudo install -Dm644 packaging/systemd/letsnote-wheelpad.service /etc/systemd/user/letsnote-wheelpad.service
 sudo install -Dm644 packaging/modules-load/letsnote-wheelpad.conf /etc/modules-load.d/letsnote-wheelpad.conf
 sudo udevadm control --reload-rules && sudo udevadm trigger

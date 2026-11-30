@@ -1,0 +1,8 @@
+# Mark the virtual passthrough touchpad as an internal touchpad so
+# libinput pairs it with the built-in keyboard for Disable-While-Typing
+# (DWT), despite being exposed on BUS_VIRTUAL via uinput.
+
+[LetsNote WheelPad Virtual Touchpad]
+MatchName=*letsnote-wheelpad*
+MatchUdevType=touchpad
+AttrKeyboardIntegration=internal
