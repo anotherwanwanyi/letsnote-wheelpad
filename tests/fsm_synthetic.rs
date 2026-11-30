@@ -15,6 +15,7 @@ fn default_scroll() -> Scroll {
 fn lift() -> TouchFrame {
     TouchFrame {
         contact: false,
+        buttons_pressed: false,
         touches: Vec::new(),
     }
 }
@@ -26,6 +27,7 @@ fn touch(x: i32, y: i32) -> TouchFrame {
 fn touch_frame(touches: &[(usize, i32, i32, i32)]) -> TouchFrame {
     TouchFrame {
         contact: !touches.is_empty(),
+        buttons_pressed: false,
         touches: touches
             .iter()
             .map(|&(slot, tracking_id, x, y)| TrackedTouch {
@@ -285,7 +287,9 @@ fn pending_samples_preheat_scroll_detector() {
     let mut det = CircularDetector::new();
     let scroll = default_scroll();
 
-    let frames: Vec<_> = (0..=4)
+    // Frames 0..=2 enter Scrolling { locked: false }; frames 3..=6 complete
+    // the 4-frame early-preemption window and flush the preheated delta.
+    let frames: Vec<_> = (0..=6)
         .map(|i| {
             let theta = i as f64 * PI / 16.0;
             touch(
@@ -295,10 +299,13 @@ fn pending_samples_preheat_scroll_detector() {
         })
         .collect();
     let actions = drive(&mut fsm, &mut det, &scroll, &frames);
-    assert!(matches!(fsm.state(), FsmState::Scrolling { .. }));
+    assert!(matches!(
+        fsm.state(),
+        FsmState::Scrolling { locked: true, .. }
+    ));
     assert!(
         !actions.is_empty(),
-        "held intent samples should contribute to the first scroll tick"
+        "held intent samples should contribute to the first scroll tick once locked"
     );
 }
 
@@ -671,6 +678,7 @@ fn light_touch_before_btn_touch_is_still_held_in_moving() {
     // Frame 1 reports a valid MT slot tracking ID before BTN_TOUCH flips true.
     let light_frame = TouchFrame {
         contact: false,
+        buttons_pressed: false,
         touches: vec![TrackedTouch {
             slot: 0,
             tracking_id: PRIMARY_TRACKING_ID,
@@ -815,15 +823,35 @@ fn fine_per_frame_movements_emit_high_frequency_v120_updates() {
         500 + (220.0 * engage_theta.sin()).round() as i32,
     );
     drive(&mut fsm, &mut det, &scroll, &[start, early, engage]);
-    assert!(matches!(fsm.state(), FsmState::Scrolling { .. }));
+    assert!(matches!(
+        fsm.state(),
+        FsmState::Scrolling { locked: false, .. }
+    ));
+
+    // Advance past the 4-frame early-preemption window so Scrolling locks in.
+    let lock_frames: Vec<_> = (1..=4)
+        .map(|i| {
+            let theta = engage_theta + (i as f64) * (0.5 * PI / 180.0);
+            touch(
+                500 + (220.0 * theta.cos()).round() as i32,
+                500 + (220.0 * theta.sin()).round() as i32,
+            )
+        })
+        .collect();
+    drive(&mut fsm, &mut det, &scroll, &lock_frames);
+    assert!(matches!(
+        fsm.state(),
+        FsmState::Scrolling { locked: true, .. }
+    ));
 
     // Now advance in tiny 0.5° (~1.9 device unit) steps per frame.
     // Under the old 8-unit deadband, these frames were held back for
     // 5 frames at a time; with `push_polar_sample`, nearly every frame
     // emits a smooth 1-2 unit v120 update.
+    let base_theta = engage_theta + 4.0 * (0.5 * PI / 180.0);
     let fine_frames: Vec<_> = (1..=6)
         .map(|i| {
-            let theta = engage_theta + (i as f64) * (0.5 * PI / 180.0);
+            let theta = base_theta + (i as f64) * (0.5 * PI / 180.0);
             touch(
                 500 + (220.0 * theta.cos()).round() as i32,
                 500 + (220.0 * theta.sin()).round() as i32,
@@ -835,5 +863,144 @@ fn fine_per_frame_movements_emit_high_frequency_v120_updates() {
         actions.len() >= 5,
         "expected per-frame high-res updates on fine 2-unit steps, got only {}: {actions:?}",
         actions.len()
+    );
+}
+
+#[test]
+fn held_button_on_outer_ring_touchdown_enters_passthrough_immediately() {
+    let mut fsm = Fsm::new(500, 500);
+    let mut det = CircularDetector::new();
+    let scroll = default_scroll();
+
+    // Drag-select: user holds physical BTN_LEFT before touching outer ring.
+    let mut frame = touch(720, 500);
+    frame.buttons_pressed = true;
+    let actions = drive(&mut fsm, &mut det, &scroll, &[frame]);
+    assert!(actions.is_empty());
+    assert_eq!(fsm.state(), FsmState::Passthrough);
+}
+
+#[test]
+fn button_press_during_moving_flushes_to_passthrough() {
+    let mut fsm = Fsm::new(500, 500);
+    let mut det = CircularDetector::new();
+    let scroll = default_scroll();
+
+    drive(&mut fsm, &mut det, &scroll, &[touch(720, 500)]);
+    assert!(matches!(fsm.state(), FsmState::Moving { .. }));
+
+    let mut click = touch(720, 500);
+    click.buttons_pressed = true;
+    let actions = drive(&mut fsm, &mut det, &scroll, &[click]);
+    assert!(actions.is_empty());
+    assert_eq!(fsm.state(), FsmState::Passthrough);
+}
+
+#[test]
+fn button_press_during_early_scroll_preempts_to_passthrough() {
+    let mut fsm = Fsm::new(500, 500);
+    let mut det = CircularDetector::new();
+    let scroll = default_scroll();
+
+    let start = touch(720, 500);
+    let early_theta = PI / 16.0;
+    let early = touch(
+        500 + (220.0 * early_theta.cos()).round() as i32,
+        500 + (220.0 * early_theta.sin()).round() as i32,
+    );
+    let engage_theta = PI / 8.0;
+    let engage = touch(
+        500 + (220.0 * engage_theta.cos()).round() as i32,
+        500 + (220.0 * engage_theta.sin()).round() as i32,
+    );
+    drive(&mut fsm, &mut det, &scroll, &[start, early, engage]);
+    assert!(matches!(
+        fsm.state(),
+        FsmState::Scrolling { locked: false, .. }
+    ));
+
+    let mut click = touch(700, 580);
+    click.buttons_pressed = true;
+    let actions = drive(&mut fsm, &mut det, &scroll, &[click]);
+    assert!(actions.is_empty());
+    assert_eq!(fsm.state(), FsmState::Passthrough);
+}
+
+#[test]
+fn reset_after_resync_enters_passthrough_if_active_else_idle() {
+    let mut fsm = Fsm::new(500, 500);
+    let mut det = CircularDetector::new();
+    let scroll = default_scroll();
+
+    drive(&mut fsm, &mut det, &scroll, &[touch(720, 500)]);
+    assert!(matches!(fsm.state(), FsmState::Moving { .. }));
+
+    fsm.reset_after_resync(&mut det, true);
+    assert_eq!(fsm.state(), FsmState::Passthrough);
+
+    fsm.reset_after_resync(&mut det, false);
+    assert_eq!(fsm.state(), FsmState::Idle);
+}
+
+#[test]
+fn early_scroll_preemption_buffers_wheel_delta_and_discards_on_second_finger() {
+    let mut fsm = Fsm::new(500, 500);
+    let mut det = CircularDetector::new();
+    let scroll = default_scroll();
+
+    let start = touch(720, 500);
+    let early_theta = PI / 16.0;
+    let early = touch(
+        500 + (220.0 * early_theta.cos()).round() as i32,
+        500 + (220.0 * early_theta.sin()).round() as i32,
+    );
+    let engage_theta = PI / 8.0;
+    let engage = touch(
+        500 + (220.0 * engage_theta.cos()).round() as i32,
+        500 + (220.0 * engage_theta.sin()).round() as i32,
+    );
+
+    // Entering Scrolling { locked: false } must buffer wheel delta instead of
+    // emitting immediately, so a preempted 2-finger gesture leaks zero ticks.
+    let initial_actions = drive(&mut fsm, &mut det, &scroll, &[start, early, engage]);
+    assert!(initial_actions.is_empty());
+    assert!(matches!(
+        fsm.state(),
+        FsmState::Scrolling { locked: false, .. }
+    ));
+
+    let second_finger = touch_frame(&[(0, PRIMARY_TRACKING_ID, 680, 580), (1, 202, 560, 560)]);
+    let preempt_actions = drive(&mut fsm, &mut det, &scroll, &[second_finger]);
+    assert!(preempt_actions.is_empty());
+    assert_eq!(fsm.state(), FsmState::MultiTouch);
+}
+
+#[test]
+fn early_scroll_flushes_buffered_delta_on_early_lift() {
+    let mut fsm = Fsm::new(500, 500);
+    let mut det = CircularDetector::new();
+    let scroll = default_scroll();
+
+    let start = touch(720, 500);
+    let early_theta = PI / 16.0;
+    let early = touch(
+        500 + (220.0 * early_theta.cos()).round() as i32,
+        500 + (220.0 * early_theta.sin()).round() as i32,
+    );
+    let engage_theta = PI / 8.0;
+    let engage = touch(
+        500 + (220.0 * engage_theta.cos()).round() as i32,
+        500 + (220.0 * engage_theta.sin()).round() as i32,
+    );
+    let pre_lift = drive(&mut fsm, &mut det, &scroll, &[start, early, engage]);
+    assert!(pre_lift.is_empty());
+
+    // Lifting during the early-preemption window still flushes the buffered
+    // micro-flick scroll delta.
+    let on_lift = drive(&mut fsm, &mut det, &scroll, &[lift()]);
+    assert_eq!(fsm.state(), FsmState::Idle);
+    assert!(
+        !on_lift.is_empty(),
+        "short circular flick lifting before lock-in should still emit buffered scroll"
     );
 }

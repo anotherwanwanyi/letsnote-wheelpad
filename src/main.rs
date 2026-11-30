@@ -1,10 +1,11 @@
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
 use nix::poll::{poll, PollFd, PollFlags};
+use nix::sys::signal::{SigSet, Signal};
+use nix::sys::signalfd::{SfdFlags, SignalFd};
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -25,7 +26,11 @@ const SCROLLING_WATCHDOG: Duration = Duration::from_secs(5);
 /// Normal moving gestures resolve much earlier (after 3–20 samples).
 const MAX_PENDING_TOUCHPAD_FRAMES: usize = 64;
 
-static STOP: AtomicBool = AtomicBool::new(false);
+/// Time bound on `Moving` (pending intent) before falling back to pointer
+/// passthrough. Prevents a stationary touch-and-hold in the outer ring from
+/// sitting in `pending_touchpad_frames` indefinitely or being replayed as a
+/// zero-duration tap on lift.
+const PENDING_INTENT_TIMEOUT: Duration = Duration::from_millis(180);
 
 #[derive(Parser, Debug)]
 #[command(
@@ -59,21 +64,23 @@ fn main() {
 fn run(args: Args) -> Result<()> {
     let explicit_config = args.config.is_some();
     let config_path = args.config.unwrap_or_else(Config::default_path);
-    let config_exists = config_path.exists();
-    if explicit_config && !config_exists {
-        return Err(Error::ConfigIo {
-            path: config_path,
-            source: std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "specified config file does not exist",
-            ),
-        });
-    }
-    let config = Config::load(&config_path)?;
+    let (config, config_loaded) = match Config::load_if_exists(&config_path)? {
+        Some(cfg) => (cfg, true),
+        None if explicit_config => {
+            return Err(Error::ConfigIo {
+                path: config_path,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "specified config file does not exist",
+                ),
+            });
+        }
+        None => (Config::default(), false),
+    };
 
     init_tracing(&config, args.debug);
 
-    if config_exists {
+    if config_loaded {
         info!(?config_path, "config loaded");
     } else {
         info!(?config_path, "config file not found; using defaults");
@@ -107,7 +114,12 @@ fn run(args: Args) -> Result<()> {
     let mut vwheel = UinputWheel::create()?;
     info!("virtual wheel created");
 
-    // 4. Grab the physical pad permanently. After this point libinput
+    // 4. Set up signalfd BEFORE grabbing the physical touchpad so SIGTERM /
+    //    SIGINT are delivered race-free through poll() from the moment we
+    //    take ownership of the device.
+    let mut sigfd = setup_signalfd()?;
+
+    // 5. Grab the physical pad permanently. After this point libinput
     //    sees no events from the physical device; everything flows
     //    through our virtual touchpad. Releasing the grab is handled
     //    by `Drop` on `input.device` (and by the panic-safety cleanup
@@ -118,53 +130,68 @@ fn run(args: Args) -> Result<()> {
         .map_err(|source| Error::Grab { source })?;
     info!("physical touchpad grabbed (passthrough mode)");
 
-    // 5. Notify systemd we're ready.
+    // 6. Notify systemd we're ready.
     if let Err(e) = sd_notify_ready() {
         warn!("sd_notify Ready failed (acceptable outside systemd): {e}");
     }
 
-    // 6. Build the algorithm and FSM.
+    // 7. Build the algorithm and FSM.
     let mut detector = CircularDetector::new();
     let mut fsm = Fsm::with_radius(input.center_x, input.center_y, input.radius);
 
-    // 7. Signal handling.
-    install_signal_handlers()?;
-
     // 8. Main loop.
     let raw_fd = input.device.as_raw_fd();
+    let sig_raw_fd = sigfd.as_raw_fd();
     let mut last_packet_at = Instant::now();
+    let mut pending_since: Option<Instant> = None;
     // Outer-ring single-finger frames are held here while the FSM decides
     // whether they are circular intent or ordinary pointer/multi-touch.
     // Each entry remains one SYN_REPORT-bounded physical frame.
-    let mut pending_touchpad_frames = Vec::new();
+    let mut pending_touchpad_frames: Vec<Vec<evdev::InputEvent>> = Vec::new();
 
-    while !STOP.load(Ordering::Relaxed) {
+    loop {
         // While scrolling, cap the wait so the watchdog can fire when
-        // packet flow truly stalls (not when a long deliberate scroll
-        // is in progress — last_packet_at is reset on every frame).
+        // packet flow truly stalls; while in Moving, cap the wait so a
+        // stationary outer-ring touch flushes to passthrough on timeout.
         let timeout_ms: i32 = if fsm.is_scrolling() {
             let remaining = SCROLLING_WATCHDOG.saturating_sub(last_packet_at.elapsed());
+            remaining.as_millis().max(1).min(i32::MAX as u128) as i32
+        } else if let Some(since) = pending_since {
+            let remaining = PENDING_INTENT_TIMEOUT.saturating_sub(since.elapsed());
             remaining.as_millis().max(1).min(i32::MAX as u128) as i32
         } else {
             -1
         };
-        // SAFETY: raw_fd is owned by `input.device` which outlives the
-        // borrow for the iteration; we never read/write through the
-        // BorrowedFd ourselves.
-        let borrowed = unsafe { BorrowedFd::borrow_raw(raw_fd) };
-        let mut fds = [PollFd::new(&borrowed, PollFlags::POLLIN)];
+        // SAFETY: raw_fd and sig_raw_fd are owned by `input.device` and
+        // `sigfd`, both of which outlive the borrows for this iteration.
+        let borrowed_input = unsafe { BorrowedFd::borrow_raw(raw_fd) };
+        let borrowed_sig = unsafe { BorrowedFd::borrow_raw(sig_raw_fd) };
+        let mut fds = [
+            PollFd::new(&borrowed_input, PollFlags::POLLIN),
+            PollFd::new(&borrowed_sig, PollFlags::POLLIN),
+        ];
         let n = match poll(&mut fds, timeout_ms) {
             Ok(n) => n,
             Err(nix::errno::Errno::EINTR) => continue,
             Err(e) => {
                 error!("poll error: {e}");
-                break;
+                return Err(Error::Poll { source: e });
             }
         };
 
+        if fds[1]
+            .revents()
+            .is_some_and(|flags| flags.contains(PollFlags::POLLIN))
+        {
+            if let Ok(Some(info)) = sigfd.read_signal() {
+                info!(signal = info.ssi_signo, "received termination signal");
+            }
+            break;
+        }
+
         if n == 0 {
-            // Timeout. Watchdog fires only if we've been stuck in
-            // Scrolling without any packet for the full window.
+            // Timeout. Handle either the Scrolling watchdog or the Moving
+            // pending-intent timeout.
             if fsm.is_scrolling() && last_packet_at.elapsed() >= SCROLLING_WATCHDOG {
                 if input.verify_active_contact() {
                     // A finger is genuinely still resting on the touchpad
@@ -175,22 +202,55 @@ fn run(args: Args) -> Result<()> {
                     warn!("scrolling watchdog fired — forcing idle, resuming passthrough");
                     fsm.force_idle(&mut detector);
                     pending_touchpad_frames.clear();
+                    pending_since = None;
+                }
+            } else if fsm.is_pending()
+                && pending_since.is_some_and(|s| s.elapsed() >= PENDING_INTENT_TIMEOUT)
+                && fsm.cancel_pending()
+            {
+                debug!(
+                    frames = pending_touchpad_frames.len(),
+                    "pending intent timeout reached; choosing pointer passthrough"
+                );
+                pending_since = None;
+                for events in pending_touchpad_frames.drain(..) {
+                    if let Err(e) = vtouchpad.forward(&events) {
+                        warn!("virtual touchpad buffered forward failed: {e}");
+                    }
                 }
             }
             continue;
         }
 
-        let frames = match input.poll_frames() {
-            Ok(fs) => fs,
+        let batch = match input.poll_frames() {
+            Ok(b) => b,
             Err(e) => {
                 warn!("evdev read error: {e}");
-                // On hot-unplug evdev returns ENODEV. Log and exit so
-                // systemd restarts us. A future enhancement could
-                // re-enumerate the device.
-                break;
+                // On hot-unplug evdev returns ENODEV. Return Err so the
+                // process exits non-zero and systemd's Restart=on-failure
+                // restarts us.
+                return Err(e);
             }
         };
 
+        if batch.syn_dropped {
+            warn!(
+                has_active_input = batch.has_active_input,
+                "evdev SYN_DROPPED — resyncing virtual touchpad and resetting FSM"
+            );
+            pending_touchpad_frames.clear();
+            pending_since = None;
+            fsm.reset_after_resync(&mut detector, batch.has_active_input);
+            if !batch.resync_events.is_empty() {
+                if let Err(e) = vtouchpad.forward(&batch.resync_events) {
+                    warn!("virtual touchpad resync forward failed: {e}");
+                }
+            }
+            last_packet_at = Instant::now();
+            continue;
+        }
+
+        let frames = batch.frames;
         if frames.is_empty() {
             // No SYN_REPORT in this fetch (events were only partial).
             continue;
@@ -265,6 +325,12 @@ fn run(args: Args) -> Result<()> {
                     }
                 }
             }
+
+            if fsm.is_pending() {
+                pending_since.get_or_insert_with(Instant::now);
+            } else {
+                pending_since = None;
+            }
         }
     }
 
@@ -304,7 +370,7 @@ fn forwarding_decision(previous: FsmState, current: FsmState) -> ForwardingDecis
                 FsmState::Passthrough | FsmState::MultiTouch | FsmState::Idle
             ) | (
                 FsmState::Scrolling { locked: false, .. },
-                FsmState::MultiTouch
+                FsmState::MultiTouch | FsmState::Passthrough
             )
         )
     {
@@ -340,23 +406,14 @@ fn sd_notify_ready() -> std::io::Result<()> {
         .map_err(|e| std::io::Error::other(e.to_string()))
 }
 
-fn install_signal_handlers() -> Result<()> {
-    use nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
-
-    extern "C" fn handler(_sig: libc::c_int) {
-        STOP.store(true, Ordering::Relaxed);
-    }
-
-    let action = SigAction::new(
-        SigHandler::Handler(handler),
-        SaFlags::empty(),
-        SigSet::empty(),
-    );
-    unsafe {
-        sigaction(Signal::SIGTERM, &action).map_err(|source| Error::Signal { source })?;
-        sigaction(Signal::SIGINT, &action).map_err(|source| Error::Signal { source })?;
-    }
-    Ok(())
+fn setup_signalfd() -> Result<SignalFd> {
+    let mut mask = SigSet::empty();
+    mask.add(Signal::SIGTERM);
+    mask.add(Signal::SIGINT);
+    mask.thread_block()
+        .map_err(|source| Error::Signal { source })?;
+    SignalFd::with_flags(&mask, SfdFlags::SFD_NONBLOCK | SfdFlags::SFD_CLOEXEC)
+        .map_err(|source| Error::Signal { source })
 }
 
 #[cfg(test)]
@@ -420,6 +477,10 @@ mod tests {
         );
         assert_eq!(
             forwarding_decision(EARLY_SCROLLING, FsmState::MultiTouch),
+            ForwardingDecision::FlushHeld
+        );
+        assert_eq!(
+            forwarding_decision(EARLY_SCROLLING, FsmState::Passthrough),
             ForwardingDecision::FlushHeld
         );
         assert_eq!(

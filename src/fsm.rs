@@ -50,6 +50,9 @@ pub struct TrackedTouch {
 #[derive(Clone, Debug)]
 pub struct TouchFrame {
     pub contact: bool,
+    /// Whether any physical mouse button (`BTN_LEFT`, `BTN_RIGHT`,
+    /// `BTN_MIDDLE`) is currently pressed on the touchpad evdev node.
+    pub buttons_pressed: bool,
     /// All active type-B multitouch slots, ordered by slot number.
     pub touches: Vec<TrackedTouch>,
 }
@@ -71,6 +74,10 @@ pub struct Fsm {
     pad_radius: Option<i32>,
     intent_samples: Vec<TouchSample>,
     early_scroll_frames: usize,
+    /// Wheel movement accumulated during the brief `Scrolling { locked: false }`
+    /// preemption window. Flushed once single-finger scrolling locks in (or on
+    /// early lift), and discarded if a second finger or button preempts.
+    early_scroll_delta: WheelDelta,
 }
 
 const INTENT_SAMPLE_DEADBAND_SQ: i64 = 64; // 8 device units
@@ -101,6 +108,7 @@ impl Fsm {
             pad_radius: None,
             intent_samples: Vec::with_capacity(INTENT_MAX_SAMPLES),
             early_scroll_frames: 0,
+            early_scroll_delta: WheelDelta::default(),
         }
     }
 
@@ -112,6 +120,7 @@ impl Fsm {
             pad_radius: Some(radius.max(1)),
             intent_samples: Vec::with_capacity(INTENT_MAX_SAMPLES),
             early_scroll_frames: 0,
+            early_scroll_delta: WheelDelta::default(),
         }
     }
 
@@ -121,6 +130,10 @@ impl Fsm {
 
     pub fn is_scrolling(&self) -> bool {
         matches!(self.state, FsmState::Scrolling { .. })
+    }
+
+    pub fn is_pending(&self) -> bool {
+        matches!(self.state, FsmState::Moving { .. })
     }
 
     /// Advance the FSM by one touch frame. Mutates the supplied detector
@@ -144,6 +157,7 @@ impl Fsm {
             self.state = FsmState::Idle;
             self.intent_samples.clear();
             self.early_scroll_frames = 0;
+            self.early_scroll_delta = WheelDelta::default();
             return Action::None;
         }
 
@@ -152,6 +166,13 @@ impl Fsm {
         match self.state {
             // ---------- Idle (state 1) ----------
             FsmState::Idle if !has_contact => Action::None,
+            FsmState::Idle if frame.buttons_pressed => {
+                // Physical mouse button is already held (e.g. drag-select
+                // with Let's Note's left button) or pressed on touch-down.
+                // Never capture circular scrolling; pass through immediately.
+                self.state = FsmState::Passthrough;
+                Action::None
+            }
             FsmState::Idle if frame.touches.len() > 1 => {
                 self.state = FsmState::MultiTouch;
                 Action::None
@@ -206,6 +227,13 @@ impl Fsm {
             FsmState::Moving { .. } if !has_contact => {
                 // Lift before engagement → Idle.
                 self.state = FsmState::Idle;
+                self.intent_samples.clear();
+                Action::None
+            }
+            FsmState::Moving { .. } if frame.buttons_pressed => {
+                // Physical click / clickpad press during pending intent:
+                // immediately flush held frames as ordinary pointer input.
+                self.state = FsmState::Passthrough;
                 self.intent_samples.clear();
                 Action::None
             }
@@ -289,17 +317,18 @@ impl Fsm {
                                     );
                                 }
                             }
+                            // Buffer the initial wheel delta until the brief
+                            // early-preemption window locks in so a preempted
+                            // multi-finger gesture never leaks spurious wheel
+                            // ticks before being replayed to libinput.
                             self.early_scroll_frames = 0;
+                            self.early_scroll_delta = delta;
                             self.state = FsmState::Scrolling {
                                 tracking_id,
                                 axis,
                                 locked: false,
                             };
-                            if !delta.is_zero() {
-                                emit(delta, scroll, axis)
-                            } else {
-                                Action::None
-                            }
+                            Action::None
                         }
                     }
                 }
@@ -320,7 +349,7 @@ impl Fsm {
             FsmState::Passthrough => Action::None,
 
             // ---------- Scrolling (state 4) ----------
-            FsmState::Scrolling { .. } if !has_contact => {
+            FsmState::Scrolling { axis, locked, .. } if !has_contact => {
                 // Lift → Idle directly. Returning straight to Idle on the
                 // all-up frame ensures the runtime suppresses this final
                 // lift frame (`previous_scrolling == true`) while the
@@ -329,6 +358,21 @@ impl Fsm {
                 // leaking through a dummy Debounce transition.
                 self.state = FsmState::Idle;
                 self.early_scroll_frames = 0;
+                let buffered = std::mem::take(&mut self.early_scroll_delta);
+                if !locked && !buffered.is_zero() {
+                    emit(buffered, scroll, axis)
+                } else {
+                    Action::None
+                }
+            }
+            FsmState::Scrolling { locked: false, .. } if frame.buttons_pressed => {
+                // A physical button press during the early-preemption window
+                // preempts into Passthrough so the held frames and click are
+                // flushed cleanly to libinput.
+                self.state = FsmState::Passthrough;
+                self.early_scroll_frames = 0;
+                self.early_scroll_delta = WheelDelta::default();
+                detector.on_gesture_start();
                 Action::None
             }
             FsmState::Scrolling { locked: false, .. } if frame.touches.len() > 1 => {
@@ -339,6 +383,7 @@ impl Fsm {
                 // frames to libinput as a complete multi-finger gesture.
                 self.state = FsmState::MultiTouch;
                 self.early_scroll_frames = 0;
+                self.early_scroll_delta = WheelDelta::default();
                 detector.on_gesture_start();
                 Action::None
             }
@@ -348,7 +393,8 @@ impl Fsm {
                 locked,
             } => {
                 self.early_scroll_frames = self.early_scroll_frames.saturating_add(1);
-                if !locked && self.early_scroll_frames >= EARLY_SCROLL_PREEMPT_FRAMES {
+                let now_locked = locked || self.early_scroll_frames >= EARLY_SCROLL_PREEMPT_FRAMES;
+                if !locked && now_locked {
                     self.state = FsmState::Scrolling {
                         tracking_id,
                         axis,
@@ -363,19 +409,27 @@ impl Fsm {
                     .touches
                     .iter()
                     .find(|touch| touch.tracking_id == tracking_id);
-                if let Some(touch) = tracked {
-                    if !detector.push_polar_sample(touch.pos) {
-                        return Action::None;
+                let frame_delta = if let Some(touch) = tracked {
+                    if detector.push_polar_sample(touch.pos) {
+                        detector.step_polar(self.center_x, self.center_y, scroll.sensitivity)
+                    } else {
+                        WheelDelta::default()
                     }
-                    let delta =
-                        detector.step_polar(self.center_x, self.center_y, scroll.sensitivity);
-                    if !delta.is_zero() {
-                        emit(delta, scroll, axis)
+                } else {
+                    WheelDelta::default()
+                };
+
+                if !now_locked {
+                    self.early_scroll_delta += frame_delta;
+                    Action::None
+                } else {
+                    let mut total = std::mem::take(&mut self.early_scroll_delta);
+                    total += frame_delta;
+                    if !total.is_zero() {
+                        emit(total, scroll, axis)
                     } else {
                         Action::None
                     }
-                } else {
-                    Action::None
                 }
             }
         }
@@ -391,6 +445,28 @@ impl Fsm {
         self.state = FsmState::Idle;
         self.intent_samples.clear();
         self.early_scroll_frames = 0;
+        self.early_scroll_delta = WheelDelta::default();
+        detector.on_gesture_start();
+    }
+
+    /// Reset state after an evdev `SYN_DROPPED` resync. If any physical
+    /// contact or button is still active in the kernel (and has just been
+    /// synced to the virtual touchpad), enter `Passthrough` so the virtual
+    /// touchpad owns the remaining gesture until all-up; otherwise return
+    /// to `Idle`.
+    pub fn reset_after_resync(
+        &mut self,
+        detector: &mut CircularDetector,
+        has_active_input: bool,
+    ) {
+        self.state = if has_active_input {
+            FsmState::Passthrough
+        } else {
+            FsmState::Idle
+        };
+        self.intent_samples.clear();
+        self.early_scroll_frames = 0;
+        self.early_scroll_delta = WheelDelta::default();
         detector.on_gesture_start();
     }
 
