@@ -1,5 +1,7 @@
-use std::os::fd::{AsRawFd, BorrowedFd};
-use std::path::PathBuf;
+use std::ffi::{CString, OsStr, OsString};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
@@ -140,8 +142,13 @@ fn run(args: Args) -> Result<()> {
     let mut fsm = Fsm::with_radius(input.center_x, input.center_y, input.radius);
 
     // 8. Main loop.
+    let config_watcher = ConfigWatcher::new(&config_path);
+    if config_watcher.is_some() {
+        info!(?config_path, "watching config directory for live reload");
+    }
     let raw_fd = input.device.as_raw_fd();
     let sig_raw_fd = sigfd.as_raw_fd();
+    let watch_raw_fd = config_watcher.as_ref().map(|w| w.as_raw_fd());
     let mut last_packet_at = Instant::now();
     let mut pending_since: Option<Instant> = None;
     // Outer-ring single-finger frames are held here while the FSM decides
@@ -162,14 +169,18 @@ fn run(args: Args) -> Result<()> {
         } else {
             -1
         };
-        // SAFETY: raw_fd and sig_raw_fd are owned by `input.device` and
-        // `sigfd`, both of which outlive the borrows for this iteration.
+        // SAFETY: raw_fd, sig_raw_fd, and watch_raw_fd are owned by
+        // `input.device`, `sigfd`, and `config_watcher`, all of which outlive
+        // the borrows for this iteration.
         let borrowed_input = unsafe { BorrowedFd::borrow_raw(raw_fd) };
         let borrowed_sig = unsafe { BorrowedFd::borrow_raw(sig_raw_fd) };
-        let mut fds = [
-            PollFd::new(&borrowed_input, PollFlags::POLLIN),
-            PollFd::new(&borrowed_sig, PollFlags::POLLIN),
-        ];
+        let borrowed_watch = watch_raw_fd.map(|fd| unsafe { BorrowedFd::borrow_raw(fd) });
+        let mut fds = Vec::with_capacity(3);
+        fds.push(PollFd::new(&borrowed_input, PollFlags::POLLIN));
+        fds.push(PollFd::new(&borrowed_sig, PollFlags::POLLIN));
+        if let Some(ref wfd) = borrowed_watch {
+            fds.push(PollFd::new(wfd, PollFlags::POLLIN));
+        }
         let n = match poll(&mut fds, timeout_ms) {
             Ok(n) => n,
             Err(nix::errno::Errno::EINTR) => continue,
@@ -186,29 +197,7 @@ fn run(args: Args) -> Result<()> {
             let mut should_exit = false;
             while let Ok(Some(info)) = sigfd.read_signal() {
                 if info.ssi_signo == Signal::SIGHUP as u32 {
-                    match Config::load_if_exists(&config_path) {
-                        Ok(Some(new_cfg)) => {
-                            config.scroll = new_cfg.scroll;
-                            info!(
-                                ?config_path,
-                                scroll = ?config.scroll,
-                                "reloaded scroll config on SIGHUP"
-                            );
-                        }
-                        Ok(None) => {
-                            config.scroll = Config::default().scroll;
-                            info!(
-                                ?config_path,
-                                "config file missing on SIGHUP; restored default scroll config"
-                            );
-                        }
-                        Err(e) => {
-                            warn!(
-                                ?config_path,
-                                "failed to reload config on SIGHUP (keeping current settings): {e}"
-                            );
-                        }
-                    }
+                    reload_scroll_config(&mut config, &config_path, "SIGHUP");
                 } else {
                     info!(signal = info.ssi_signo, "received termination signal");
                     should_exit = true;
@@ -218,6 +207,23 @@ fn run(args: Args) -> Result<()> {
                 break;
             }
             continue;
+        }
+
+        if let (Some(watcher), Some(watch_pfd)) = (&config_watcher, fds.get(2)) {
+            if watch_pfd
+                .revents()
+                .is_some_and(|flags| flags.contains(PollFlags::POLLIN))
+            {
+                if watcher.drain_config_changed() {
+                    reload_scroll_config(&mut config, &config_path, "inotify");
+                }
+                if !fds[0]
+                    .revents()
+                    .is_some_and(|flags| flags.contains(PollFlags::POLLIN))
+                {
+                    continue;
+                }
+            }
         }
 
         if n == 0 {
@@ -458,6 +464,120 @@ fn setup_signalfd() -> Result<SignalFd> {
         .map_err(|source| Error::Signal { source })
 }
 
+fn reload_scroll_config(config: &mut Config, config_path: &Path, trigger: &str) {
+    match Config::load_if_exists(config_path) {
+        Ok(Some(new_cfg)) => {
+            config.scroll = new_cfg.scroll;
+            info!(
+                trigger,
+                ?config_path,
+                scroll = ?config.scroll,
+                "reloaded scroll config"
+            );
+        }
+        Ok(None) => {
+            config.scroll = Config::default().scroll;
+            info!(
+                trigger,
+                ?config_path,
+                "config file missing; restored default scroll config"
+            );
+        }
+        Err(e) => {
+            warn!(
+                trigger,
+                ?config_path,
+                "failed to reload config (keeping current settings): {e}"
+            );
+        }
+    }
+}
+
+/// Watches the config file's parent directory via Linux `inotify` so both
+/// in-place writes and atomic editor renames (temp file -> rename) trigger
+/// live scroll-config reloads without polling.
+struct ConfigWatcher {
+    fd: OwnedFd,
+    target_name: OsString,
+}
+
+impl ConfigWatcher {
+    fn new(config_path: &Path) -> Option<Self> {
+        let target_name = config_path.file_name()?.to_os_string();
+        let parent = match config_path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let c_parent = CString::new(parent.as_os_str().as_bytes()).ok()?;
+
+        let raw = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if raw < 0 {
+            warn!(
+                "inotify_init1 failed ({}); falling back to SIGHUP-only reload",
+                std::io::Error::last_os_error()
+            );
+            return None;
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_DELETE;
+        let wd = unsafe { libc::inotify_add_watch(fd.as_raw_fd(), c_parent.as_ptr(), mask) };
+        if wd < 0 {
+            debug!(
+                ?parent,
+                "inotify_add_watch failed ({}); live file watch disabled (SIGHUP still active)",
+                std::io::Error::last_os_error()
+            );
+            return None;
+        }
+        Some(Self { fd, target_name })
+    }
+
+    fn as_raw_fd(&self) -> libc::c_int {
+        self.fd.as_raw_fd()
+    }
+
+    /// Drain all queued inotify events and return `true` if any matched the
+    /// target config filename.
+    fn drain_config_changed(&self) -> bool {
+        let mut buf = [0u8; 4096];
+        let mut changed = false;
+        let header_size = std::mem::size_of::<libc::inotify_event>();
+
+        loop {
+            let n = unsafe {
+                libc::read(
+                    self.fd.as_raw_fd(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+            let total = n as usize;
+            let mut offset = 0;
+            while offset + header_size <= total {
+                let ev: libc::inotify_event =
+                    unsafe { std::ptr::read_unaligned(buf.as_ptr().add(offset).cast()) };
+                let name_start = offset + header_size;
+                let name_end = (name_start + ev.len as usize).min(total);
+                if ev.len > 0 && name_start < name_end {
+                    let raw_name = &buf[name_start..name_end];
+                    let nul_pos = raw_name
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(raw_name.len());
+                    if OsStr::from_bytes(&raw_name[..nul_pos]) == self.target_name.as_os_str() {
+                        changed = true;
+                    }
+                }
+                offset = name_end;
+            }
+        }
+        changed
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -533,5 +653,36 @@ mod tests {
             forwarding_decision(FsmState::Passthrough, FsmState::Passthrough),
             ForwardingDecision::Forward
         );
+    }
+
+    #[test]
+    fn config_watcher_detects_direct_write_and_atomic_rename_only_for_target_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "letsnote-wheelpad-inotify-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg_path = dir.join("config.toml");
+        let watcher = ConfigWatcher::new(&cfg_path).expect("inotify watch should succeed");
+
+        // Writing an unrelated file in the same directory must not trigger reload.
+        std::fs::write(dir.join("other.txt"), "ignore").unwrap();
+        assert!(!watcher.drain_config_changed());
+
+        // Direct in-place write to config.toml triggers reload.
+        std::fs::write(&cfg_path, "[scroll]\nsensitivity = -4\n").unwrap();
+        assert!(watcher.drain_config_changed());
+        assert!(!watcher.drain_config_changed());
+
+        // Atomic editor save (write temp file -> rename over config.toml) also triggers reload.
+        let tmp_path = dir.join(".config.toml.tmp");
+        std::fs::write(&tmp_path, "[scroll]\nsensitivity = -3\n").unwrap();
+        assert!(!watcher.drain_config_changed());
+        std::fs::rename(&tmp_path, &cfg_path).unwrap();
+        assert!(watcher.drain_config_changed());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
