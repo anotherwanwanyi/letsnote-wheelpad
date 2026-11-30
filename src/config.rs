@@ -74,10 +74,17 @@ impl Default for Log {
 impl Config {
     /// Load from a TOML file. Missing file → defaults (warned by caller).
     pub fn load(path: &Path) -> Result<Self> {
+        Ok(Self::load_if_exists(path)?.unwrap_or_default())
+    }
+
+    /// Load from a TOML file, returning `Ok(None)` only when the file does not
+    /// exist (`NotFound`). Avoids TOCTOU `exists()` checks and preserves
+    /// permission or I/O errors accurately.
+    pub fn load_if_exists(path: &Path) -> Result<Option<Self>> {
         let text = match fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default());
+                return Ok(None);
             }
             Err(source) => {
                 return Err(Error::ConfigIo {
@@ -91,10 +98,15 @@ impl Config {
             source,
         })?;
         cfg.validate()?;
-        Ok(cfg)
+        Ok(Some(cfg))
     }
 
     pub fn validate(&self) -> Result<()> {
+        regex::Regex::new(&self.device_name_regex).map_err(|source| Error::RegexInvalid {
+            pattern: self.device_name_regex.clone(),
+            source,
+        })?;
+
         let s = &self.scroll;
         if !(-4..=2).contains(&s.sensitivity) {
             return Err(Error::ConfigRange {
@@ -122,6 +134,22 @@ impl Config {
                 key: "scroll.horizontal_end",
                 value: s.horizontal_end as i64,
                 expected: "0..=15",
+            });
+        }
+        if s.horizontal_start == s.horizontal_end {
+            return Err(Error::ConfigValue {
+                key: "scroll.horizontal_start/end",
+                value: format!("{}..{}", s.horizontal_start, s.horizontal_end),
+                expected: "distinct start and end sectors (0..=15)",
+            });
+        }
+
+        let level = self.log.level.to_ascii_lowercase();
+        if !matches!(level.as_str(), "trace" | "debug" | "info" | "warn" | "error") {
+            return Err(Error::ConfigValue {
+                key: "log.level",
+                value: self.log.level.clone(),
+                expected: "trace | debug | info | warn | error",
             });
         }
         Ok(())
@@ -191,5 +219,23 @@ mod tests {
         assert!(c.validate().is_ok());
         c.scroll.sensitivity = -3;
         assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_invalid_log_level_regex_and_empty_horizontal_arc() {
+        let mut c = Config::default();
+        c.log.level = "verbose".to_string();
+        assert!(c.validate().is_err());
+
+        let c = Config {
+            device_name_regex: "[unclosed".to_string(),
+            ..Default::default()
+        };
+        assert!(c.validate().is_err());
+
+        let mut c = Config::default();
+        c.scroll.horizontal_start = 4;
+        c.scroll.horizontal_end = 4;
+        assert!(c.validate().is_err());
     }
 }

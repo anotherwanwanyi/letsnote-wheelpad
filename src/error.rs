@@ -19,6 +19,13 @@ pub enum Error {
         expected: &'static str,
     },
 
+    #[error("invalid config value: {key} = {value:?}; expected {expected}")]
+    ConfigValue {
+        key: &'static str,
+        value: String,
+        expected: &'static str,
+    },
+
     #[error("could not find a touchpad matching `{regex}`. Set `device = \"/dev/input/eventN\"` in the config to override.")]
     DeviceNotFound { regex: String },
 
@@ -54,6 +61,9 @@ pub enum Error {
 
     #[error("signal handling setup failed: {source}")]
     Signal { source: nix::errno::Errno },
+
+    #[error("poll failed: {source}")]
+    Poll { source: nix::errno::Errno },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
