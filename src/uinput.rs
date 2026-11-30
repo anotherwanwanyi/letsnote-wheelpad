@@ -136,6 +136,18 @@ fn prepare_wheel_events(
 // --- Touchpad passthrough device -----------------------------------------
 
 const TOUCHPAD_PRODUCT_ID: u16 = 0x7470; // ASCII "tp"
+/// Linux `UINPUT_MAX_NAME_SIZE` is 80 bytes including the NUL terminator.
+const UINPUT_MAX_NAME_BYTES: usize = 79;
+const VIRTUAL_TOUCHPAD_SUFFIX: &str = " (letsnote-wheelpad)";
+
+fn format_virtual_touchpad_name(physical_name: &str) -> String {
+    let max_prefix = UINPUT_MAX_NAME_BYTES.saturating_sub(VIRTUAL_TOUCHPAD_SUFFIX.len());
+    let mut end = physical_name.len().min(max_prefix);
+    while end > 0 && !physical_name.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{}", &physical_name[..end], VIRTUAL_TOUCHPAD_SUFFIX)
+}
 
 pub struct UinputTouchpad {
     dev: VirtualDevice,
@@ -152,10 +164,7 @@ impl UinputTouchpad {
             return Err(Error::UinputMissing);
         }
 
-        let name = format!(
-            "{} (letsnote-wheelpad)",
-            physical.name().unwrap_or("Touchpad")
-        );
+        let name = format_virtual_touchpad_name(physical.name().unwrap_or("Touchpad"));
         let mut builder = VirtualDeviceBuilder::new()
             .map_err(|source| Error::UinputCreate { source })?
             .name(&name)
@@ -300,5 +309,16 @@ mod tests {
         assert_eq!(events[0].value(), 40);
         assert_eq!(events[1].code(), RelativeAxisType::REL_WHEEL.0);
         assert_eq!(events[1].value(), 1);
+    }
+
+    #[test]
+    fn virtual_touchpad_name_respects_uinput_max_len_and_utf8_boundaries() {
+        let short = format_virtual_touchpad_name("Synaptics TM3562");
+        assert_eq!(short, "Synaptics TM3562 (letsnote-wheelpad)");
+
+        let long_utf8 = "触摸板".repeat(30); // 270 bytes of 3-byte UTF-8 chars
+        let truncated = format_virtual_touchpad_name(&long_utf8);
+        assert!(truncated.len() <= UINPUT_MAX_NAME_BYTES);
+        assert!(truncated.ends_with(VIRTUAL_TOUCHPAD_SUFFIX));
     }
 }
