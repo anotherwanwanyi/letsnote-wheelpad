@@ -24,9 +24,20 @@ Works on Wayland and X11 by reading evdev events directly from the physical Syna
 
 These changes were tested on a Panasonic Let's Note CF-FV1 running Arch Linux. This is provided for reference only and does not imply compatibility with other models.
 
-## Build and install from source
+## Build and install
 
-This fork does not publish Debian, RPM, or AUR packages.
+This fork does not publish official Debian, RPM, or AUR packages.
+
+### Arch Linux (via `makepkg` / `pacman`)
+
+```sh
+git clone https://github.com/anotherwanwanyi/letsnote-wheelpad.git
+cd letsnote-wheelpad/packaging/arch
+makepkg -sicf
+systemctl --user daemon-reload && systemctl --user enable --now letsnote-wheelpad.service
+```
+
+### Manual install from source
 
 ```sh
 git clone https://github.com/anotherwanwanyi/letsnote-wheelpad.git
