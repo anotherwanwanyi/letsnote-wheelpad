@@ -86,7 +86,7 @@ const INTENT_MAX_SAMPLES: usize = 20;
 const INTENT_MIN_TURN: f64 = 3.5 * PI / 180.0; // 3.5° of net chord-direction curvature
 const INTENT_TANGENTIAL_RATIO: f64 = 1.5;
 const POINTER_RADIAL_RATIO: f64 = 1.5;
-const POINTER_MIN_RADIAL_TRAVEL: f64 = 40.0;
+const POINTER_MIN_RADIAL_TRAVEL: f64 = 20.0;
 const POINTER_STRAIGHT_SWEEP: f64 = PI / 12.0; // 15°
 /// Number of single-finger frames after initial `Scrolling` capture during
 /// which a newly arriving second finger can still preempt into `MultiTouch`.

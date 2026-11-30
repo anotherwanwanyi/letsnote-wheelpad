@@ -1004,3 +1004,25 @@ fn early_scroll_flushes_buffered_delta_on_early_lift() {
         "short circular flick lifting before lock-in should still emit buffered scroll"
     );
 }
+
+#[test]
+fn short_radial_pointer_stroke_releases_quickly_to_passthrough() {
+    let mut fsm = Fsm::with_radius(385, 385, 385);
+    let mut det = CircularDetector::new();
+    let scroll = default_scroll();
+
+    // Start in the outer ring (r = 350) and move ~20 units radially inward
+    // (still outside the 0.68 * 385 ≈ 262 dead-zone gate). This should
+    // resolve to Passthrough within 3 samples instead of holding for 40+ units.
+    drive(
+        &mut fsm,
+        &mut det,
+        &scroll,
+        &[
+            touch(385 + 350, 385),
+            touch(385 + 340, 385),
+            touch(385 + 330, 385),
+        ],
+    );
+    assert_eq!(fsm.state(), FsmState::Passthrough);
+}
