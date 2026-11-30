@@ -29,35 +29,44 @@ fn circle_samples(
     out
 }
 
-fn run_gesture(samples: &[TouchSample], sensitivity: i32) -> WheelDelta {
+fn run_polar_gesture(
+    center_x: i32,
+    center_y: i32,
+    samples: &[TouchSample],
+    sensitivity: i32,
+) -> WheelDelta {
     let mut d = CircularDetector::new();
     d.on_gesture_start();
     let mut total = WheelDelta::default();
     for s in samples {
-        if d.push_if_moved(*s) {
-            total += d.step(sensitivity);
+        if d.push_polar_sample(*s) {
+            total += d.step_polar(center_x, center_y, sensitivity);
         }
     }
     total
 }
 
 #[test]
-fn push_if_moved_reports_deadband_and_stationary_samples() {
+fn push_polar_sample_filters_stationary_and_one_unit_jitter() {
     let mut d = CircularDetector::new();
     let start = TouchSample { x: 100, y: 100 };
 
-    assert!(d.push_if_moved(start), "the first sample must be stored");
+    assert!(d.push_polar_sample(start), "the first sample must be stored");
     assert!(
-        !d.push_if_moved(start),
+        !d.push_polar_sample(start),
         "an identical stationary sample must be rejected"
     );
     assert!(
-        !d.push_if_moved(TouchSample { x: 108, y: 100 }),
-        "movement exactly on the 8-unit deadband must be rejected"
+        !d.push_polar_sample(TouchSample { x: 101, y: 100 }),
+        "1-unit orthogonal jitter must be rejected"
     );
     assert!(
-        d.push_if_moved(TouchSample { x: 109, y: 100 }),
-        "movement past the deadband must be stored"
+        d.push_polar_sample(TouchSample { x: 101, y: 101 }),
+        "diagonal 1+1 movement (dx^2+dy^2 = 2) must be stored"
+    );
+    assert!(
+        d.push_polar_sample(TouchSample { x: 103, y: 101 }),
+        "2-unit movement must be stored"
     );
 }
 
@@ -68,7 +77,7 @@ fn full_clockwise_circle_emits_negative_ticks() {
     // convention). Passing the value through to uinput unchanged
     // scrolls DOWN according to the detector's internal sign convention.
     let samples = circle_samples(500, 500, 200.0, 0.0, 2.0 * PI, 40);
-    let total = run_gesture(&samples, 0);
+    let total = run_polar_gesture(500, 500, &samples, 0);
     assert!(
         total.discrete < 0,
         "clockwise circle should produce negative ticks (got {total:?})"
@@ -83,7 +92,7 @@ fn full_clockwise_circle_emits_negative_ticks() {
 #[test]
 fn full_counterclockwise_circle_emits_positive_ticks() {
     let samples = circle_samples(500, 500, 200.0, 0.0, -2.0 * PI, 40);
-    let total = run_gesture(&samples, 0);
+    let total = run_polar_gesture(500, 500, &samples, 0);
     assert!(
         total.discrete > 0,
         "counterclockwise circle should produce positive ticks (got {total:?})"
@@ -92,63 +101,50 @@ fn full_counterclockwise_circle_emits_positive_ticks() {
 }
 
 #[test]
-fn straight_line_produces_zero_ticks() {
+fn radial_straight_line_produces_zero_ticks() {
+    // Purely radial motion along the +X ray from center (500, 500) has zero
+    // polar angle displacement and must produce zero wheel output.
     let samples: Vec<_> = (0..20)
         .map(|i| TouchSample {
-            x: 100 + i * 30,
+            x: 550 + i * 10,
             y: 500,
         })
         .collect();
-    let total = run_gesture(&samples, 0);
+    let total = run_polar_gesture(500, 500, &samples, 0);
     assert_eq!(
         total,
         WheelDelta::default(),
-        "straight line must not scroll"
+        "radial straight line must not scroll"
     );
 }
 
 #[test]
-fn zig_zag_does_not_engage() {
-    // Alternating sign deltas larger than π/4 → per-delta π/4 reject
-    // truncates history below 3 valid deltas, so step returns 0
-    // every packet.
-    let zigs: Vec<TouchSample> = [
-        (100, 100),
-        (130, 200),
-        (160, 100),
-        (190, 200),
-        (220, 100),
-        (250, 200),
-        (280, 100),
-        (310, 200),
-        (340, 100),
-        (370, 200),
-        (400, 100),
-        (430, 200),
-        (460, 100),
-        (490, 200),
-        (520, 100),
-        (550, 200),
-        (580, 100),
-        (610, 200),
-        (640, 100),
-        (670, 200),
-    ]
-    .iter()
-    .map(|(x, y)| TouchSample { x: *x, y: *y })
-    .collect();
-    let total = run_gesture(&zigs, 0);
+fn large_angular_jumps_are_rejected_as_noise() {
+    // Alternating jumps larger than NOISE_REJECT_ANGLE (π/4) around the center
+    // must be rejected on every step.
+    let samples = [
+        TouchSample { x: 700, y: 500 }, // 0°
+        TouchSample { x: 500, y: 700 }, // 90°
+        TouchSample { x: 300, y: 500 }, // 180°
+        TouchSample { x: 500, y: 300 }, // 270°
+    ];
+    let total = run_polar_gesture(500, 500, &samples, 0);
     assert_eq!(
         total,
         WheelDelta::default(),
-        "zig-zag should not produce wheel movement (got {total:?})"
+        "large >π/4 jumps must be rejected (got {total:?})"
     );
 }
 
 #[test]
 fn half_circle_does_not_exceed_full() {
-    let full = run_gesture(&circle_samples(500, 500, 200.0, 0.0, 2.0 * PI, 40), 0);
-    let half = run_gesture(&circle_samples(500, 500, 200.0, 0.0, PI, 20), 0);
+    let full = run_polar_gesture(
+        500,
+        500,
+        &circle_samples(500, 500, 200.0, 0.0, 2.0 * PI, 40),
+        0,
+    );
+    let half = run_polar_gesture(500, 500, &circle_samples(500, 500, 200.0, 0.0, PI, 20), 0);
     assert!(full.discrete < 0 && half.discrete < 0);
     assert!(
         half.discrete.abs() <= full.discrete.abs(),
@@ -158,36 +154,41 @@ fn half_circle_does_not_exceed_full() {
 
 #[test]
 fn reverse_circle_has_opposite_sign() {
-    let cw = run_gesture(&circle_samples(500, 500, 200.0, 0.0, 2.0 * PI, 40), 0);
-    let ccw = run_gesture(&circle_samples(500, 500, 200.0, 0.0, -2.0 * PI, 40), 0);
+    let cw = run_polar_gesture(
+        500,
+        500,
+        &circle_samples(500, 500, 200.0, 0.0, 2.0 * PI, 40),
+        0,
+    );
+    let ccw = run_polar_gesture(
+        500,
+        500,
+        &circle_samples(500, 500, 200.0, 0.0, -2.0 * PI, 40),
+        0,
+    );
     assert!(cw.discrete < 0 && ccw.discrete > 0, "cw={cw:?} ccw={ccw:?}");
 }
 
 #[test]
 fn sign_convention_positive_overflow_yields_negative_tick() {
-    // Populate history, then manually push the accumulator past +π and
-    // verify a subsequent step drains negative. This sidesteps any
-    // dependence on real gesture geometry; it directly exercises the
-    // emit branch.
+    // Populate two points, then manually push the accumulator past +π and
+    // verify a subsequent polar step drains negative.
     let mut d = CircularDetector::new();
     d.on_gesture_start();
-    for s in circle_samples(500, 500, 200.0, 0.0, 0.5, 5) {
-        if d.push_if_moved(s) {
-            let _ = d.step(0);
+    for s in circle_samples(500, 500, 200.0, 0.0, 0.1, 3) {
+        if d.push_polar_sample(s) {
+            let _ = d.step_polar(500, 500, 0);
         }
     }
     d.set_accumulator_for_test(PI + 0.01);
-    let delta = d.step(0);
+    let delta = d.step_polar(500, 500, 0);
     assert_eq!(delta.discrete, -1);
 }
 
 #[test]
 fn high_resolution_movement_precedes_a_legacy_notch() {
-    // Three points are also the circular-intent minimum. The high-res path
-    // can use their first curvature delta without waiting for the legacy
-    // detector's five-point noise gate.
-    let samples = circle_samples(385, 385, 340.0, 0.0, 8.0 * PI / 180.0, 3);
-    let delta = run_gesture(&samples, 0);
+    let samples = circle_samples(385, 385, 340.0, 0.0, 4.0 * PI / 180.0, 3);
+    let delta = run_polar_gesture(385, 385, &samples, 0);
 
     assert_ne!(delta.v120, 0, "the early arc should emit a v120 fraction");
     assert_eq!(
@@ -197,28 +198,28 @@ fn high_resolution_movement_precedes_a_legacy_notch() {
 }
 
 #[test]
-fn stationary_pause_preserves_history_for_high_resolution_resume() {
+fn stationary_pause_preserves_state_for_high_resolution_resume() {
     let mut detector = CircularDetector::new();
     let initial = circle_samples(385, 385, 340.0, 0.0, 8.0 * PI / 180.0, 3);
     let mut initial_delta = WheelDelta::default();
     for sample in &initial {
-        if detector.push_if_moved(*sample) {
-            initial_delta += detector.step(0);
+        if detector.push_polar_sample(*sample) {
+            initial_delta += detector.step_polar(385, 385, 0);
         }
     }
     assert_ne!(initial_delta.v120, 0);
 
     let stationary = *initial.last().unwrap();
     for _ in 0..100 {
-        assert!(!detector.push_if_moved(stationary));
+        assert!(!detector.push_polar_sample(stationary));
     }
 
     let resumed = circle_samples(385, 385, 340.0, 10.0 * PI / 180.0, 0.0, 1)[0];
-    assert!(detector.push_if_moved(resumed));
-    let resumed_delta = detector.step(0);
+    assert!(detector.push_polar_sample(resumed));
+    let resumed_delta = detector.step_polar(385, 385, 0);
     assert_ne!(
         resumed_delta.v120, 0,
-        "resuming the same contact should not refill detector history"
+        "resuming the same contact should immediately produce high-res output"
     );
 }
 
@@ -228,7 +229,7 @@ fn sub_v120_rounding_residue_is_not_lost() {
     // lowest sensitivity. Retained floating-point residue must still turn
     // many such steps into visible integer high-resolution movement.
     let samples = circle_samples(0, 0, 5000.0, 0.0, 0.2, 101);
-    let delta = run_gesture(&samples, -4);
+    let delta = run_polar_gesture(0, 0, &samples, -4);
 
     assert!(
         (-20..=-17).contains(&delta.v120),
@@ -240,8 +241,8 @@ fn sub_v120_rounding_residue_is_not_lost() {
 #[test]
 fn extended_low_sensitivity_reduces_high_resolution_distance() {
     let samples = circle_samples(500, 500, 200.0, 0.0, PI, 40);
-    let lowest = run_gesture(&samples, -4);
-    let previous_lowest = run_gesture(&samples, -2);
+    let lowest = run_polar_gesture(500, 500, &samples, -4);
+    let previous_lowest = run_polar_gesture(500, 500, &samples, -2);
 
     assert!(lowest.v120.abs() < previous_lowest.v120.abs());
     assert!(lowest.v120.abs() * 2 <= previous_lowest.v120.abs() + 1);
@@ -343,7 +344,7 @@ fn step_polar_has_no_startup_surge_or_fast_to_slow_ghost_momentum() {
     let samples = circle_samples(500, 500, 300.0, 0.0, PI / 2.0, 19); // 5° per step
     let mut step_v120 = Vec::new();
     for s in &samples {
-        if d.push_if_moved(*s) {
+        if d.push_polar_sample(*s) {
             let delta = d.step_polar(500, 500, 0);
             if delta.v120 != 0 {
                 step_v120.push(delta.v120);
@@ -388,4 +389,59 @@ fn radial_gate_with_radius_scales_proportionally() {
         TouchSample { x: 385, y: 385 },
         10
     ));
+}
+
+#[test]
+fn step_polar_ignores_samples_near_center_singularity() {
+    let mut d = CircularDetector::new();
+    // Two points 5 units from center separated by ~37° — without the
+    // center-singularity guard this would emit a huge wheel jump.
+    assert!(d.push_polar_sample(TouchSample { x: 505, y: 500 }));
+    assert!(d.push_polar_sample(TouchSample { x: 504, y: 503 }));
+    let delta = d.step_polar(500, 500, 2);
+    assert_eq!(delta, WheelDelta::default());
+}
+
+#[test]
+fn discrete_wheel_has_reversal_hysteresis_at_detent_boundary() {
+    let mut d = CircularDetector::new();
+    d.on_gesture_start();
+
+    // Advance CW just past the first +PI detent boundary (sensitivity 0 -> 20).
+    // At sensitivity 20, 0.16 rad * 20 = 3.2 rad > PI -> emits discrete = -1,
+    // accumulator becomes ~ -3.08 rad.
+    let s0 = TouchSample { x: 800, y: 500 }; // 0 rad, r = 300
+    let theta1 = 0.16_f64;
+    let s1 = TouchSample {
+        x: 500 + (300.0 * theta1.cos()).round() as i32,
+        y: 500 + (300.0 * theta1.sin()).round() as i32,
+    };
+    assert!(d.push_polar_sample(s0));
+    assert!(d.push_polar_sample(s1));
+    let forward = d.step_polar(500, 500, 0);
+    assert_eq!(forward.discrete, -1);
+
+    // Tiny CCW twitch of -0.01 rad (-0.2 rad scaled) crosses -PI, which used
+    // to immediately chatter +1. With hysteresis it must not flip yet.
+    let theta2 = 0.15_f64;
+    let s2 = TouchSample {
+        x: 500 + (300.0 * theta2.cos()).round() as i32,
+        y: 500 + (300.0 * theta2.sin()).round() as i32,
+    };
+    assert!(d.push_polar_sample(s2));
+    let twitch = d.step_polar(500, 500, 0);
+    assert_eq!(
+        twitch.discrete, 0,
+        "tiny reversal past detent boundary must not chatter"
+    );
+
+    // Genuine CCW reversal past the hysteresis band (-PI - PI/4) does emit +1.
+    let theta3 = 0.08_f64;
+    let s3 = TouchSample {
+        x: 500 + (300.0 * theta3.cos()).round() as i32,
+        y: 500 + (300.0 * theta3.sin()).round() as i32,
+    };
+    assert!(d.push_polar_sample(s3));
+    let reversed = d.step_polar(500, 500, 0);
+    assert_eq!(reversed.discrete, 1);
 }
