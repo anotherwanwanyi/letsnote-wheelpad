@@ -64,7 +64,7 @@ fn main() {
 fn run(args: Args) -> Result<()> {
     let explicit_config = args.config.is_some();
     let config_path = args.config.unwrap_or_else(Config::default_path);
-    let (config, config_loaded) = match Config::load_if_exists(&config_path)? {
+    let (mut config, config_loaded) = match Config::load_if_exists(&config_path)? {
         Some(cfg) => (cfg, true),
         None if explicit_config => {
             return Err(Error::ConfigIo {
@@ -183,10 +183,41 @@ fn run(args: Args) -> Result<()> {
             .revents()
             .is_some_and(|flags| flags.contains(PollFlags::POLLIN))
         {
-            if let Ok(Some(info)) = sigfd.read_signal() {
-                info!(signal = info.ssi_signo, "received termination signal");
+            let mut should_exit = false;
+            while let Ok(Some(info)) = sigfd.read_signal() {
+                if info.ssi_signo == Signal::SIGHUP as u32 {
+                    match Config::load_if_exists(&config_path) {
+                        Ok(Some(new_cfg)) => {
+                            config.scroll = new_cfg.scroll;
+                            info!(
+                                ?config_path,
+                                scroll = ?config.scroll,
+                                "reloaded scroll config on SIGHUP"
+                            );
+                        }
+                        Ok(None) => {
+                            config.scroll = Config::default().scroll;
+                            info!(
+                                ?config_path,
+                                "config file missing on SIGHUP; restored default scroll config"
+                            );
+                        }
+                        Err(e) => {
+                            warn!(
+                                ?config_path,
+                                "failed to reload config on SIGHUP (keeping current settings): {e}"
+                            );
+                        }
+                    }
+                } else {
+                    info!(signal = info.ssi_signo, "received termination signal");
+                    should_exit = true;
+                }
             }
-            break;
+            if should_exit {
+                break;
+            }
+            continue;
         }
 
         if n == 0 {
@@ -266,6 +297,16 @@ fn run(args: Args) -> Result<()> {
             let prev_state = fsm.state();
             let action = fsm.step(&pf.frame, &mut detector, &config.scroll);
             let now_state = fsm.state();
+            if prev_state != now_state {
+                debug!(
+                    from = ?prev_state,
+                    to = ?now_state,
+                    touches = pf.frame.touches.len(),
+                    contact = pf.frame.contact,
+                    buttons = pf.frame.buttons_pressed,
+                    "fsm transition"
+                );
+            }
 
             match action {
                 Action::None => {}
@@ -410,6 +451,7 @@ fn setup_signalfd() -> Result<SignalFd> {
     let mut mask = SigSet::empty();
     mask.add(Signal::SIGTERM);
     mask.add(Signal::SIGINT);
+    mask.add(Signal::SIGHUP);
     mask.thread_block()
         .map_err(|source| Error::Signal { source })?;
     SignalFd::with_flags(&mask, SfdFlags::SFD_NONBLOCK | SfdFlags::SFD_CLOEXEC)
